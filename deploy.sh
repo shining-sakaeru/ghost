@@ -20,6 +20,7 @@ fi
 STAMP="$(date +%Y%m%d-%H%M%S)"
 STAGE="$PROJECT_DIR/.docs-export-$STAMP"
 URLS="$PROJECT_DIR/.ghost-export-urls-$STAMP"
+ROUTE_MANIFEST="$PROJECT_DIR/.ghost-export-routes-$STAMP.json"
 WGET_LOG="${TMPDIR:-/tmp}/ghost-export-wget-$STAMP.log"
 PUBLIC_URL="$(python3 - "$PROJECT_DIR/config.production.json" <<'PY'
 import json
@@ -29,15 +30,17 @@ with open(sys.argv[1], encoding='utf-8') as config_file:
 PY
 )"
 mkdir "$STAGE"
-trap 'rm -f "$URLS" "$WGET_LOG"; if [[ -n "$ASKPASS" ]]; then rm -f "$ASKPASS"; fi' EXIT
+trap 'rm -f "$URLS" "$WGET_LOG" "$ROUTE_MANIFEST"; if [[ -n "$ASKPASS" ]]; then rm -f "$ASKPASS"; fi' EXIT
 
-python3 - "$GHOST_URL" "$PUBLIC_URL" >"$URLS" <<'PY'
+python3 - "$GHOST_URL" "$PUBLIC_URL" "$ROUTE_MANIFEST" >"$URLS" <<'PY'
+import json
 import sys
 import xml.etree.ElementTree as ET
 from urllib.request import Request, urlopen
 from urllib.parse import urlsplit, urlunsplit
 
-base_url, public_url = (value.rstrip('/') for value in sys.argv[1:])
+base_url, public_url = (value.rstrip('/') for value in sys.argv[1:3])
+manifest_path = sys.argv[3]
 internal, public = urlsplit(base_url), urlsplit(public_url)
 if not internal.scheme or not internal.netloc or not public.scheme or not public.netloc:
     raise SystemExit('GHOST_URL and config.production.json url must be absolute URLs.')
@@ -75,6 +78,7 @@ if not required.issubset(sitemap_files):
 
 routes = set()
 route_counts = {'posts': 0, 'pages': 0, 'authors': 0, 'tags': 0}
+page_routes = {kind: set() for kind in route_counts}
 for filename, sitemap_url in sitemap_files.items():
     child_root = fetch_xml(sitemap_url)
     category = next((name for name in route_counts if filename == f'sitemap-{name}.xml'), None)
@@ -83,9 +87,15 @@ for filename, sitemap_url in sitemap_files.items():
             continue
         loc = next((node.text for node in url_node if tag(node) == 'loc' and node.text), None)
         if loc:
-            routes.add(local_url(loc))
+            url = local_url(loc)
+            routes.add(url)
             if category:
                 route_counts[category] += 1
+                page_routes[category].add(urlsplit(url).path)
+
+# Keep the categories before URLS is reused for media paths.
+with open(manifest_path, 'x', encoding='utf-8') as out:
+    json.dump({kind: sorted(paths) for kind, paths in page_routes.items()}, out)
 
 print(base_url + '/')
 for url in sorted(routes):
@@ -273,6 +283,11 @@ if [[ -d "$PROJECT_DIR/assets/fonts" ]]; then
     mkdir -p "$STAGE/assets/fonts"
     cp -a "$PROJECT_DIR/assets/fonts/." "$STAGE/assets/fonts/"
 fi
+
+# The navigation work belongs to the fresh Ghost export, not to the separate
+# Pages checkout which is replaced wholesale. Fail before promoting any files.
+python3 "$PROJECT_DIR/scripts/build_pages_navigation.py" "$STAGE" "$ROUTE_MANIFEST" --origin "$PAGES_URL"
+python3 "$PROJECT_DIR/scripts/check_pages_export.py" "$STAGE" --origin "$PAGES_URL"
 
 if [[ -e "$PROJECT_DIR/docs" ]]; then
     mv "$PROJECT_DIR/docs" "$PROJECT_DIR/docs.backup-$STAMP"
